@@ -28,7 +28,9 @@ import numpy as np
 from openai import OpenAI
 from tqdm import tqdm
 
+import sys
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+from evaluation.hop_aware_eval import compute_tool_call_metrics, aggregate_tool_metrics
 
 # ── 与 SFT/GRPO 一致的配置 ──────────────────────────────────────
 
@@ -67,15 +69,20 @@ def _load_retrieval(index_dir: str, device: str):
 
         import networkx as nx
         with open(os.path.join(index_dir, "knowledge_graph.json")) as f:
-            _retrieval["graph"] = nx.node_link_graph(json.load(f))
+            data = json.load(f)
+            # NetworkX 3.x 用 edges=，旧版用 links=
+            try:
+                _retrieval["graph"] = nx.node_link_graph(data, edges="edges")
+            except TypeError:
+                _retrieval["graph"] = nx.node_link_graph(data)
         with open(os.path.join(index_dir, "entity_embeddings.pkl"), "rb") as f:
             _retrieval["entity_data"] = pickle.load(f)
 
         from sentence_transformers import SentenceTransformer, CrossEncoder
         _retrieval["embedder"] = SentenceTransformer(
-            os.environ.get("BGE_M3_PATH", "models/bge-m3"), device=device)
+            "/share/project/kouqian/Files/model_hub/bge-m3", device=device)
         _retrieval["reranker"] = CrossEncoder(
-            os.environ.get("BGE_RERANKER_PATH", "models/bge-reranker-v2-m3"),
+            "/share/project/kouqian/Files/model_hub/bge-reranker-v2-m3",
             max_length=512, device=device)
         print(f"[eval] Retrieval loaded on {device}")
 
@@ -280,7 +287,8 @@ def run_agentic_single(client: OpenAI, model: str, question: str,
     ]
 
     tool_calls_made = []
-    evidence_pieces = []  # 收集所有检索到的 evidence
+    evidence_pieces = []  # 收集所有检索到的 evidence（字符串）
+    structured_evidence = []  # 结构化 evidence，用于 tool_call_metrics
     full_trajectory = ""
     num_assistant_turns = 0
 
@@ -316,6 +324,14 @@ def run_agentic_single(client: OpenAI, model: str, question: str,
                 result = tool_fn(fn_args) if tool_fn else f"(unknown tool: {fn_name})"
                 evidence_pieces.append(result)
 
+                # 从结果字符串中解析 chunk_id（格式: "[chunk_id] text..."）
+                chunk_ids = re.findall(r'^\[([^\]]+)\]', result, re.MULTILINE)
+                structured_evidence.append({
+                    "tool": fn_name,
+                    "query": fn_args.get("query", ""),
+                    "results": [{"chunk_id": cid} for cid in chunk_ids],
+                })
+
                 messages.append({"role": "assistant", "content": content})
                 messages.append({"role": "user", "content": f"<tool_response>\n{result}\n</tool_response>"})
                 full_trajectory += f"\n[tool:{fn_name}] {result[:200]}...\n"
@@ -330,6 +346,7 @@ def run_agentic_single(client: OpenAI, model: str, question: str,
     return {
         "trajectory": full_trajectory,
         "tool_calls": tool_calls_made,
+        "structured_evidence": structured_evidence,
         "num_turns": num_assistant_turns,
         "answer": _extract_answer(full_trajectory),
         "evidence": "\n".join(evidence_pieces),
@@ -399,6 +416,12 @@ def main():
         f1 = _best_f1(pred, gold, aliases)
         em = 1.0 if _normalize(pred) == _normalize(gold) else 0.0
 
+        # 工具调用准确率指标
+        tool_metrics = compute_tool_call_metrics(
+            {"evidence": out["structured_evidence"]},
+            item,  # qa_item，含 hops 字段
+        )
+
         return {
             "question": question,
             "gold": gold,
@@ -409,6 +432,7 @@ def main():
             "num_tool_calls": len(out["tool_calls"]),
             "tool_calls": out["tool_calls"],
             "evidence": out["evidence"],
+            "tool_metrics": tool_metrics,
             "latency": elapsed,
             "hops": hops,
         }
@@ -448,6 +472,7 @@ def main():
         "avg_turns": avg_turns,
         "avg_tool_calls": avg_tool_calls,
         "avg_latency": avg_latency,
+        "tool_accuracy": aggregate_tool_metrics([r["tool_metrics"] for r in results]),
         "by_hop": {},
     }
     for h, items in sorted(by_hop.items()):

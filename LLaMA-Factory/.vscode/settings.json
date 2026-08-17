@@ -1,0 +1,28 @@
+{
+    "workbench.colorCustomizations": {
+        "[Jetbrains Dark Theme]": {
+            "editor.background": "#1E1F22",
+            "editor.lineHighlightBackground": "#26282E",
+            "editor.selectionBackground": "#214283",
+            "editorIndentGuide.background1": "#6c6c6c",
+            "editorIndentGuide.activeBackground1": "#c9c4c4",
+            "activityBar.background": "#1E1F22",
+            "tab.activeBackground": "#1E1F22",
+            "tab.inactiveBackground": "#1E1F22",
+            "tab.inactiveForeground": "#c9c4c4",
+            "statusBar.background": "#1E1F22",
+            "statusBarItem.remoteBackground": "#1E1F22",
+            "editorGroupHeader.tabsBackground": "#1E1F22",
+            "list.activeSelectionBackground": "#1E1F22",
+            "list.hoverBackground": "#1E1F22",
+            "titleBar.activeBackground": "#1E1F22",
+            "titleBar.inactiveBackground": "#1E1F22",
+            "sideBar.background": "#1E1F22",
+            "terminal.background": "#1E1F22",
+            "scrollbar.shadow": "#1E1F22"
+        },
+        "activityBar.background": "#322064",
+        "titleBar.activeBackground": "#472D8C",
+        "titleBar.activeForeground": "#FCFCFE"
+    }
+}

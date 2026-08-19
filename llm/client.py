@@ -48,6 +48,7 @@ class ModelConfig:
     model_name: str                    # 实际传给 API 的模型名
     api_key: str = "EMPTY"             # API Key（本地 vLLM 用 "EMPTY"）
     max_len: int = 32768
+    max_tokens: int = 2048
     temperature: float = 0.7
     top_p: float = 0.8
     top_k: int = 20
@@ -55,6 +56,7 @@ class ModelConfig:
     timeout: int = 200
     retry_attempts: int = 20
     think_bool: bool = False
+    send_vllm_extra_body: bool = True
     _client: Optional[Any] = field(default=None, repr=False)
 
     @property
@@ -79,16 +81,28 @@ MODEL_CONFIGS: Dict[str, ModelConfig] = {
         url=VLLM_BASE_URL,
         model_name="Qwen3-4B",
         max_len=32768,
+        max_tokens=2048,
     ),
     "Qwen3-32B": ModelConfig(
         url=VLLM_32B_URL,
         model_name="Qwen/Qwen3-32B",
         max_len=131072,
+        max_tokens=2048,
     ),
     "gpt-oss-120b": ModelConfig(
         url=JUDGE_BASE_URL,
         model_name="gpt-oss-120b",
         max_len=131072,
+        max_tokens=1024,
+    ),
+    "deepseek-judge": ModelConfig(
+        url="https://api.deepseek.com",
+        model_name="deepseek-v4-flash",
+        api_key=os.environ.get("DEEPSEEK_API_KEY", ""),
+        max_len=32768,
+        max_tokens=1024,
+        temperature=0,
+        send_vllm_extra_body=False,
     ),
 }
 
@@ -151,6 +165,29 @@ def _format_messages(
     return messages
 
 
+def _build_chat_completion_kwargs(
+    config: ModelConfig,
+    messages: List[Dict[str, str]],
+    temperature: float,
+    top_p: float,
+    max_tokens: int,
+) -> Dict[str, Any]:
+    kwargs: Dict[str, Any] = {
+        "model": config.model_name,
+        "messages": messages,
+        "temperature": temperature,
+        "top_p": top_p,
+        "max_tokens": max_tokens,
+    }
+    if config.send_vllm_extra_body:
+        kwargs["extra_body"] = {
+            "chat_template_kwargs": {"enable_thinking": config.think_bool},
+            "top_k": config.top_k,
+            "min_p": config.min_p,
+        }
+    return kwargs
+
+
 def get_from_llm(
     messages: Union[str, List[Dict[str, str]]],
     model_name: str = "Qwen3-4B",
@@ -178,24 +215,20 @@ def get_from_llm(
 
     temperature = kwargs.get("temperature", config.temperature)
     top_p = kwargs.get("top_p", config.top_p)
-    max_tokens = kwargs.get("max_len", kwargs.get("max_tokens", config.max_len))
+    max_tokens = kwargs.get("max_tokens", kwargs.get("max_len", config.max_tokens))
 
     logger.info(f"Requesting {model_name} at {config.url}")
 
     for attempt in range(config.retry_attempts):
         try:
-            resp = config.client.chat.completions.create(
-                model=config.model_name,
+            request_kwargs = _build_chat_completion_kwargs(
+                config=config,
                 messages=formatted,
                 temperature=temperature,
                 top_p=top_p,
                 max_tokens=max_tokens,
-                extra_body={
-                    "chat_template_kwargs": {"enable_thinking": config.think_bool},
-                    "top_k": config.top_k,
-                    "min_p": config.min_p,
-                },
             )
+            resp = config.client.chat.completions.create(**request_kwargs)
             text = resp.choices[0].message.content
             if text:
                 return _strip_think(text)

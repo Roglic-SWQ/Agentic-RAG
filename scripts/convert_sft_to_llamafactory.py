@@ -18,6 +18,14 @@ SFT_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__)
                        "data", "financial_eval", "sft")
 OUT_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
                        "data", "financial_eval", "sft_zh_llamafactory")
+DEFAULT_TOKENIZER_PATH = os.path.join(
+    os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+    "Qwen", "Qwen3-4B",
+)
+
+
+def get_tokenizer_path() -> str:
+    return os.environ.get("QWEN_TOKENIZER_PATH", DEFAULT_TOKENIZER_PATH)
 
 
 def convert_react(input_path: str, output_path: str):
@@ -26,9 +34,7 @@ def convert_react(input_path: str, output_path: str):
     确保 SFT 训练文本和 GRPO rollout tokenization 100% 一致。
     """
     from transformers import AutoTokenizer
-    tok = AutoTokenizer.from_pretrained(
-        "/share/project/common/models/models/Qwen/Qwen3-4B", trust_remote_code=True
-    )
+    tok = AutoTokenizer.from_pretrained(get_tokenizer_path(), trust_remote_code=True)
 
     count = 0
     with open(input_path) as fin, open(output_path, "w", encoding="utf-8") as fout:
@@ -68,6 +74,10 @@ def convert_react(input_path: str, output_path: str):
 
 def convert_plan_execute(input_path: str, output_path: str):
     """Plan-Execute messages → sharegpt（已有 messages，直接写）"""
+    if not os.path.exists(input_path):
+        print(f"  plan_execute: skipped, missing {input_path}")
+        return 0
+
     count = 0
     with open(input_path) as fin, open(output_path, "w", encoding="utf-8") as fout:
         for line in fin:
@@ -83,6 +93,10 @@ def convert_plan_execute(input_path: str, output_path: str):
 
 def convert_function_call(input_path: str, output_path: str):
     """Function Calling → sharegpt（将 function_call 和 function role 转为文本）"""
+    if not os.path.exists(input_path):
+        print(f"  function_call: skipped, missing {input_path}")
+        return 0
+
     count = 0
     with open(input_path) as fin, open(output_path, "w", encoding="utf-8") as fout:
         for line in fin:
@@ -129,8 +143,11 @@ def register_datasets(out_dir: str):
     }
 
     for name, filename in datasets.items():
+        dataset_path = os.path.join(out_dir, filename)
+        if not os.path.exists(dataset_path):
+            continue
         info[name] = {
-            "file_name": os.path.join(out_dir, filename),
+            "file_name": dataset_path,
             "formatting": "sharegpt",
             "columns": {"messages": "messages"},
             "tags": {

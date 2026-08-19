@@ -1,41 +1,61 @@
 #!/bin/bash
 # SFT 训练 + Merge + 评测 一站式脚本
-# 用法: bash scripts/sft_pipeline.sh [TRAIN_GPU] [VLLM_GPU] [RETRIEVAL_GPU]
-# 示例: bash scripts/sft_pipeline.sh 3 0 1
-#   训练用 GPU 3，评测时 vLLM 用 GPU 0，embedder/reranker 用 GPU 1
+# 用法: bash training/sft_pipeline.sh [TRAIN_GPU] [VLLM_GPU] [RETRIEVAL_GPU]
+# 示例: bash training/sft_pipeline.sh 0 0 1
+#   训练用 GPU 0，评测时 vLLM 用 GPU 0，embedder/reranker 用 GPU 1
 set -e
+set -o pipefail
 
 cd "$(dirname "$0")/.."
 
 # ============================================================
 # 参数
 # ============================================================
-TRAIN_GPU=${1:-3}
+TRAIN_GPU=${1:-0}
 VLLM_GPU=${2:-0}
 RETRIEVAL_GPU=${3:-1}
 
-YAML_PATH="training/qwen3_4b_sft_zh_func_call.yaml"
-BASE_MODEL="/share/project/common/models/models/Qwen/Qwen3-4B"
-OUTPUT_DIR="training/outputs/qwen3-4b-sft-zh-func_call"
+PROJECT_DIR="$(pwd)"
+
+if [ -f "$PROJECT_DIR/.env" ]; then
+    set -a
+    . "$PROJECT_DIR/.env"
+    set +a
+fi
+
+YAML_PATH="${YAML_PATH:-training/sft_zh_react.yaml}"
+BASE_MODEL="${BASE_MODEL:-${PROJECT_DIR}/Qwen/Qwen3-4B}"
+OUTPUT_DIR="${OUTPUT_DIR:-${PROJECT_DIR}/training/outputs/qwen3-4b-sft-zh-react}"
 MERGED_DIR="${OUTPUT_DIR}-merged"
-VLLM_PORT=9097
-SERVED_MODEL="Qwen3-4B-SFT-ZH"
-EVAL_DATA_DIR="data/financial_eval_zh"
-EVAL_INDEX_DIR="data/financial_all/indexes"
-EVAL_LANG="zh"
-EVAL_WORKERS=10
-EVAL_MAX_SAMPLES=185
-JUDGE_WORKERS=20
+VLLM_PORT="${VLLM_PORT:-9097}"
+SERVED_MODEL="${SERVED_MODEL:-Qwen3-4B-SFT-ZH}"
+EVAL_DATA_DIR="${EVAL_DATA_DIR:-data/financial_eval}"
+EVAL_INDEX_DIR="${EVAL_INDEX_DIR:-data/financial_all/indexes}"
+EVAL_LANG="${EVAL_LANG:-zh}"
+EVAL_WORKERS="${EVAL_WORKERS:-1}"
+EVAL_MAX_SAMPLES="${EVAL_MAX_SAMPLES:-50}"
+JUDGE_WORKERS="${JUDGE_WORKERS:-2}"
+SKIP_TRAIN="${SKIP_TRAIN:-0}"
+VLLM_MAX_MODEL_LEN="${VLLM_MAX_MODEL_LEN:-8192}"
+VLLM_GPU_MEMORY_UTILIZATION="${VLLM_GPU_MEMORY_UTILIZATION:-0.85}"
 
 ANYRAG_PYTHON="${ANYRAG_PYTHON:-python}"
-VERL_PYTHON="${VERL_PYTHON:-python}"
-LLAMA_FACTORY="${LLAMA_FACTORY:?"请设置 LLAMA_FACTORY 路径"}"
+VERL_PYTHON="${VERL_PYTHON:-/mnt/data/LRJ/envs/verl/bin/python}"
+LLAMA_FACTORY="${LLAMA_FACTORY:-${PROJECT_DIR}/LLaMA-Factory}"
+HF_DATASETS_CACHE_DIR="${HF_DATASETS_CACHE:-${HF_HOME:-$HOME/.cache/huggingface}/datasets}"
+export PROJECT_DIR
 
 echo "============================================"
 echo "  SFT Pipeline"
 echo "  Train GPU: $TRAIN_GPU"
 echo "  vLLM GPU:  $VLLM_GPU"
 echo "  Retrieval GPU: $RETRIEVAL_GPU (embedder+reranker)"
+echo "  LLaMA-Factory: $LLAMA_FACTORY"
+echo "  YAML: $YAML_PATH"
+echo "  Base model: $BASE_MODEL"
+echo "  Output dir: $OUTPUT_DIR"
+echo "  vLLM max model len: $VLLM_MAX_MODEL_LEN"
+echo "  Judge model: ${JUDGE_LLM_MODEL:-gpt-oss-120b}"
 echo "============================================"
 
 # ============================================================
@@ -47,10 +67,10 @@ cleanup_gpu() {
     pids=$(nvidia-smi --query-compute-apps=pid --format=csv,noheader 2>/dev/null | sort -u)
     for pid in $pids; do kill -9 "$pid" 2>/dev/null || true; done
     # 2. vLLM EngineCore 子进程（nvidia-smi 经常看不到）
-    pids=$(ps aux | grep -i "vllm.*EngineCore\|EngineCore.*vllm" | grep -v grep | awk '{print $2}')
+    pids=$(ps aux | grep -i "vllm.*EngineCore\|EngineCore.*vllm" | grep -v grep | awk '{print $2}' || true)
     for pid in $pids; do kill -9 "$pid" 2>/dev/null || true; done
     # 3. 其他 vLLM 残留
-    pids=$(ps aux | grep -i "vllm" | grep -v grep | grep -v defunct | awk '{print $2}')
+    pids=$(ps aux | grep -i "vllm" | grep -v grep | grep -v defunct | awk '{print $2}' || true)
     for pid in $pids; do kill -9 "$pid" 2>/dev/null || true; done
     sleep 3
     nvidia-smi --query-gpu=index,memory.used --format=csv,noheader
@@ -68,6 +88,45 @@ check_gpu_free() {
     return 0
 }
 
+result_has_predictions() {
+    local result_path=$1
+    python - "$result_path" << 'PY'
+import json
+import sys
+
+with open(sys.argv[1], encoding="utf-8") as f:
+    data = json.load(f)
+
+results = data.get("results", [])
+if results and all((r.get("prediction") or r.get("pred") or "").strip() for r in results):
+    sys.exit(0)
+sys.exit(1)
+PY
+}
+
+wait_for_vllm_ready() {
+    local port=$1
+    local model=$2
+    local pid=$3
+
+    for i in $(seq 1 120); do
+        if ! kill -0 "$pid" 2>/dev/null; then
+            return 1
+        fi
+        if curl -sS -f "http://localhost:${port}/v1/models" > /dev/null 2>&1; then
+            if curl -sS -f -X POST "http://localhost:${port}/v1/chat/completions" \
+                -H "Content-Type: application/json" \
+                -d "{\"model\":\"${model}\",\"messages\":[{\"role\":\"user\",\"content\":\"ping\"}],\"max_tokens\":1,\"temperature\":0}" \
+                > /dev/null 2>&1; then
+                echo "  vLLM 就绪 (${i}x3s)"
+                return 0
+            fi
+        fi
+        sleep 3
+    done
+    return 1
+}
+
 # ============================================================
 # Step 0: 清理 GPU 残留
 # ============================================================
@@ -75,7 +134,7 @@ echo ""
 echo "=== Step 0: 清理 GPU ==="
 cleanup_gpu
 check_gpu_free $TRAIN_GPU || exit 1
-rm -rf /root/.cache/huggingface/datasets/json* 2>/dev/null
+rm -rf "${HF_DATASETS_CACHE_DIR}"/json* 2>/dev/null || true
 
 # ============================================================
 # Step 1: SFT 训练
@@ -84,21 +143,26 @@ echo ""
 echo "=== Step 1: SFT 训练 (GPU $TRAIN_GPU) ==="
 echo "  $(date)"
 
-cd "$LLAMA_FACTORY"
-CUDA_VISIBLE_DEVICES=$TRAIN_GPU $ANYRAG_PYTHON -m llamafactory.cli train \
-    "$(cd - > /dev/null && pwd)/$YAML_PATH"
-cd - > /dev/null
+if [ "$SKIP_TRAIN" = "1" ]; then
+    echo "  [SKIP] SKIP_TRAIN=1，使用已有训练输出"
+else
+    (
+        cd "$LLAMA_FACTORY"
+        CUDA_VISIBLE_DEVICES=$TRAIN_GPU $ANYRAG_PYTHON -m llamafactory.cli train \
+            "$PROJECT_DIR/$YAML_PATH"
+    )
 
-echo "[DONE] 训练完成 $(date)"
-ls "$OUTPUT_DIR/" | grep checkpoint
+    echo "[DONE] 训练完成 $(date)"
+    ls "$OUTPUT_DIR/" | grep checkpoint
 
-# ============================================================
-# Step 2: 清理训练后 GPU 残留
-# ============================================================
-echo ""
-echo "=== Step 2: 清理训练后残留 ==="
-sleep 3
-cleanup_gpu
+    # ============================================================
+    # Step 2: 清理训练后 GPU 残留
+    # ============================================================
+    echo ""
+    echo "=== Step 2: 清理训练后残留 ==="
+    sleep 3
+    cleanup_gpu
+fi
 
 # ============================================================
 # Step 3: Merge 所有 checkpoints
@@ -106,9 +170,12 @@ cleanup_gpu
 echo ""
 echo "=== Step 3: Merge LoRA ==="
 
-for ckpt_dir in $(ls -d ${OUTPUT_DIR}/checkpoint-* 2>/dev/null | sort -t- -k2 -n) "$OUTPUT_DIR"; do
+mapfile -t CKPT_DIRS < <(find "$OUTPUT_DIR" -maxdepth 1 -type d -name 'checkpoint-*' | sort -V)
+CKPT_DIRS+=("$OUTPUT_DIR")
+
+for ckpt_dir in "${CKPT_DIRS[@]}"; do
     ckpt_name=$(basename "$ckpt_dir")
-    if [ "$ckpt_name" = "$(basename $OUTPUT_DIR)" ]; then
+    if [ "$ckpt_name" = "$(basename "$OUTPUT_DIR")" ]; then
         merge_dir="${MERGED_DIR}"
         label="final"
     else
@@ -119,6 +186,11 @@ for ckpt_dir in $(ls -d ${OUTPUT_DIR}/checkpoint-* 2>/dev/null | sort -t- -k2 -n
     if [ -d "$merge_dir" ] && [ -f "$merge_dir/config.json" ]; then
         echo "  [SKIP] $label"
         continue
+    fi
+
+    if [ ! -f "$ckpt_dir/adapter_config.json" ]; then
+        echo "  ERROR: $label 缺少 $ckpt_dir/adapter_config.json"
+        exit 1
     fi
 
     echo "  Merging $label → $merge_dir"
@@ -132,13 +204,14 @@ export_size: 2
 export_device: cpu
 export_legacy_format: false
 YAML
-    cd "$LLAMA_FACTORY"
-    $ANYRAG_PYTHON -m llamafactory.cli export /tmp/export_ckpt.yaml 2>&1 | tail -1
-    cd - > /dev/null
+    (
+        cd "$LLAMA_FACTORY"
+        $ANYRAG_PYTHON -m llamafactory.cli export /tmp/export_ckpt.yaml
+    ) 2>&1 | tail -1
 done
 
 echo "  Merged:"
-ls -d ${OUTPUT_DIR}*merged/ 2>/dev/null
+ls -d "${OUTPUT_DIR}"*merged/ 2>/dev/null
 
 # ============================================================
 # Step 4: 串行评测所有 checkpoints
@@ -146,7 +219,7 @@ ls -d ${OUTPUT_DIR}*merged/ 2>/dev/null
 echo ""
 echo "=== Step 4: 串行评测 (vLLM GPU $VLLM_GPU, retrieval GPU $RETRIEVAL_GPU) ==="
 
-for mdir in $(ls -d ${OUTPUT_DIR}*merged/ 2>/dev/null | sort); do
+for mdir in $(ls -d "${OUTPUT_DIR}"*merged/ 2>/dev/null | sort); do
     dir_name=$(basename "$mdir")
     if echo "$dir_name" | grep -q "checkpoint"; then
         label=$(echo "$dir_name" | grep -oP 'checkpoint-\d+' | sed 's/checkpoint-/ckpt/')
@@ -156,8 +229,12 @@ for mdir in $(ls -d ${OUTPUT_DIR}*merged/ 2>/dev/null | sort); do
     result_file="results/eval_all_${EVAL_MAX_SAMPLES}_${SERVED_MODEL}-${label}_financial.json"
 
     if [ -f "$result_file" ]; then
-        echo "  [SKIP] $label already evaluated"
-        continue
+        if result_has_predictions "$result_file"; then
+            echo "  [SKIP] $label already evaluated"
+            continue
+        fi
+        echo "  [RERUN] $label existing result has empty predictions"
+        rm -f "$result_file" "${result_file%.json}_judged.json"
     fi
 
     echo ""
@@ -171,23 +248,17 @@ for mdir in $(ls -d ${OUTPUT_DIR}*merged/ 2>/dev/null | sort); do
         --model "$mdir" \
         --served-model-name "$SERVED_MODEL" \
         --port $VLLM_PORT \
-        --max-model-len 32768 \
-        --gpu-memory-utilization 0.9 \
+        --max-model-len $VLLM_MAX_MODEL_LEN \
+        --gpu-memory-utilization $VLLM_GPU_MEMORY_UTILIZATION \
+        --enforce-eager \
         --trust-remote-code \
         > tmp/vllm_eval_${label}.log 2>&1 &
     VLLM_PID=$!
 
     echo "  等待 vLLM (GPU $VLLM_GPU)..."
-    for i in $(seq 1 60); do
-        if curl -s http://localhost:${VLLM_PORT}/v1/models > /dev/null 2>&1; then
-            echo "  vLLM 就绪 (${i}x3s)"
-            break
-        fi
-        sleep 3
-    done
-
-    if ! curl -s http://localhost:${VLLM_PORT}/v1/models > /dev/null 2>&1; then
+    if ! wait_for_vllm_ready "$VLLM_PORT" "$SERVED_MODEL" "$VLLM_PID"; then
         echo "  ERROR: vLLM 超时，跳过 $label"
+        tail -n 80 "tmp/vllm_eval_${label}.log" || true
         kill -9 $VLLM_PID 2>/dev/null || true
         cleanup_gpu
         continue
@@ -221,13 +292,15 @@ done
 echo ""
 echo "=== Step 5: LLM Judge ==="
 
-RESULT_FILES=$(ls results/eval_all_*_${SERVED_MODEL}-*_financial.json 2>/dev/null)
-if [ -n "$RESULT_FILES" ]; then
+mapfile -t RESULT_FILES < <(find results -maxdepth 1 -type f -name "eval_all_*_${SERVED_MODEL}-*_financial.json" | sort)
+if [ ${#RESULT_FILES[@]} -gt 0 ]; then
     python -u scripts/run_judge_batch.py \
-        $RESULT_FILES \
+        "${RESULT_FILES[@]}" \
         --workers $JUDGE_WORKERS \
         --lang "$EVAL_LANG" \
         --data-dir "$EVAL_DATA_DIR"
+else
+    echo "  [SKIP] 没有找到待 Judge 的结果文件"
 fi
 
 # ============================================================

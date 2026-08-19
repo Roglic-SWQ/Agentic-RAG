@@ -30,6 +30,7 @@ from tqdm import tqdm
 
 import sys
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import config
 from evaluation.hop_aware_eval import compute_tool_call_metrics, aggregate_tool_metrics
 
 # ── 与 SFT/GRPO 一致的配置 ──────────────────────────────────────
@@ -49,6 +50,20 @@ _retrieval = {"chunk_store": None, "chunk_ids": None, "bm25": None,
               "faiss_index": None, "graph": None, "entity_data": None,
               "embedder": None, "reranker": None}
 _lock = Lock()
+
+
+def _get_default_eval_paths() -> tuple[str, str]:
+    return (
+        os.environ.get("NEWS_CORPUS_DIR", config.ACTIVE_DATA_DIR),
+        os.environ.get("NEWS_INDEX_DIR", config.ACTIVE_INDEX_DIR),
+    )
+
+
+def _get_retrieval_model_paths() -> tuple[str, str]:
+    return (
+        os.environ.get("BGE_M3_PATH", config.BGE_M3_PATH),
+        os.environ.get("BGE_RERANKER_PATH", config.BGE_RERANKER_PATH),
+    )
 
 
 def _load_retrieval(index_dir: str, device: str):
@@ -79,11 +94,10 @@ def _load_retrieval(index_dir: str, device: str):
             _retrieval["entity_data"] = pickle.load(f)
 
         from sentence_transformers import SentenceTransformer, CrossEncoder
-        _retrieval["embedder"] = SentenceTransformer(
-            "/share/project/kouqian/Files/model_hub/bge-m3", device=device)
+        bge_m3_path, reranker_path = _get_retrieval_model_paths()
+        _retrieval["embedder"] = SentenceTransformer(bge_m3_path, device=device)
         _retrieval["reranker"] = CrossEncoder(
-            "/share/project/kouqian/Files/model_hub/bge-reranker-v2-m3",
-            max_length=512, device=device)
+            reranker_path, max_length=512, device=device)
         print(f"[eval] Retrieval loaded on {device}")
 
 
@@ -356,6 +370,7 @@ def run_agentic_single(client: OpenAI, model: str, question: str,
 # ── 主评测流程 ──────────────────────────────────────────────────────
 
 def main():
+    default_data_dir, default_index_dir = _get_default_eval_paths()
     parser = argparse.ArgumentParser(description="Agentic evaluation")
     parser.add_argument("--model", required=True, help="Model name in vLLM or remote API")
     parser.add_argument("--port", type=int, default=9099)
@@ -365,8 +380,8 @@ def main():
                         help="API key (default: EMPTY for vLLM)")
     parser.add_argument("--max-samples", type=int, default=185)
     parser.add_argument("--max-turns", type=int, default=7)
-    parser.add_argument("--data-dir", default="data/financial_eval_zh")
-    parser.add_argument("--index-dir", default="data/financial_all/indexes")
+    parser.add_argument("--data-dir", default=default_data_dir)
+    parser.add_argument("--index-dir", default=default_index_dir)
     parser.add_argument("--device", default=None, help="Retrieval device (default: env RETRIEVAL_DEVICE or cuda:1)")
     parser.add_argument("--workers", type=int, default=5)
     parser.add_argument("--temperature", type=float, default=0.7)

@@ -34,6 +34,12 @@ _results = []  # [{question, gold, pred, em, f1, subset, ...}]
 _done_count = 0
 
 
+def _limit_qa_pairs(qa_pairs, max_samples):
+    if max_samples is None:
+        return qa_pairs
+    return qa_pairs[:max_samples]
+
+
 def run_one(app, qa, idx, total):
     """跑单条 QA"""
     from evaluation.metrics import exact_match, f1_score
@@ -135,6 +141,7 @@ def main():
     parser = argparse.ArgumentParser(description="云端模型评测")
     parser.add_argument("--model", required=True, help="模型名 (e.g. mcs-1)")
     parser.add_argument("--workers", type=int, default=10, help="并行 sample 数")
+    parser.add_argument("--max-samples", type=int, default=None, help="最多评测的样本数")
     parser.add_argument("--resume", action="store_true", help="断点续跑")
     parser.add_argument("--output", default=None, help="输出路径 (默认 results/<model>_financial.json)")
     args = parser.parse_args()
@@ -149,6 +156,7 @@ def main():
     # 加载数据
     from evaluation.run_eval import load_qa_pairs
     qa_pairs = load_qa_pairs()
+    qa_pairs = _limit_qa_pairs(qa_pairs, args.max_samples)
     print(f"[eval] Loaded {len(qa_pairs)} QA pairs")
     print(f"[eval] Subsets: {dict(Counter(q['subset'] for q in qa_pairs))}")
 

@@ -39,6 +39,19 @@ def _load_checkpoint(ckpt_path: str) -> dict[int, dict]:
     return done
 
 
+def _ensure_local_model_config(llm_client, model: str | None) -> None:
+    """Register an ad-hoc local vLLM served model name for evaluation."""
+    if not model or model in llm_client.MODEL_CONFIGS:
+        return
+
+    llm_client.MODEL_CONFIGS[model] = llm_client.ModelConfig(
+        url=llm_client.VLLM_BASE_URL,
+        model_name=model,
+        max_len=32768,
+        max_tokens=2048,
+    )
+
+
 def run_full_eval(
     max_samples: int = 200,
     subset: str | None = None,
@@ -59,6 +72,7 @@ def run_full_eval(
 
     if model:
         print(f"[eval] Model: {cfg.AGENT_LLM_MODEL} -> {model}")
+        _ensure_local_model_config(llm_client, model)
         cfg.AGENT_LLM_MODEL = model
         llm_client.AGENT_LLM_MODEL = model
 
@@ -151,6 +165,7 @@ def run_full_eval(
                 print(f"  [{i+1}] ERROR: {e}")
                 state = initial_state
                 state["final_answer"] = ""
+                state["_error"] = str(e)
             latency = time.time() - t0
 
             pred = state.get("final_answer", "")
@@ -171,6 +186,8 @@ def run_full_eval(
                 "diagnostics": diag,
                 "latency": latency,
             }
+            if state.get("_error"):
+                record["error"] = state["_error"][:500]
 
             # 保存 evidence_text（供离线 judge faithfulness / context_precision）
             evidence_list = state.get("evidence", [])
